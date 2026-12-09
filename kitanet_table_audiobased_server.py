@@ -38,7 +38,7 @@ async def main():
     while True:
         null, tableId = kitanet_helper.succeeds(int, input("Table ID: "))
         if (tableId > -1):
-            tableSessionsId = db.execute(f"select id from tablesession where table_id = {tableId} and end_datetime is null order by start_datetime desc;")
+            tableSessionsId = db.execute(f"select id from tablesession where table_id = {tableId} and end_datetime is null order by start_datetime desc limit 1;")
             if (len(tableSessionsId) > 0):
                 break
             else:
@@ -56,6 +56,9 @@ async def main():
         serverConfigPort = 50000
 
         serverConfigAddress = input("Server IP address: ")
+
+        if (serverConfigAddress == ""):
+            serverConfigAddress = "127.0.0.1"
 
         uri = f"ws://{serverConfigAddress}:{serverConfigPort}/"
 
@@ -106,14 +109,17 @@ async def main():
         def playback():
             while playbackState:
                 while (rtc.queue_has_item("audio")):
+                    print("in")
                     mic.ready = False
                     playbackAudioSlice = np.frombuffer(rtc.get_queue(channelName = "audio"), dtype = np.float32)
+                    print("read buffer")
                     if (speaker.sampleRate != mic.sampleRate):
                         audio = resample_poly(playbackAudioSlice, speaker.sampleRate, mic.sampleRate).astype(np.float32)
                     else:
                         audio = playbackAudioSlice.astype(np.float32).ravel()
-        
+                    print("playing")
                     speaker.play(audio)
+                    print("done")
                     mic.ready = True
                 time.sleep(0.1)
 

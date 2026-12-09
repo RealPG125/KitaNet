@@ -12,6 +12,8 @@ import boto3
 import difflib
 import json
 import subprocess
+import base64
+import ollama
 
 from faster_whisper import WhisperModel
 from scipy.signal import resample_poly
@@ -59,14 +61,16 @@ with open("Key/aws_secret_access_key.txt", "r", encoding = "utf=8") as file:
 with open("Key/aws_session_token.txt", "r", encoding = "utf=8") as file:
     AWS_SESSION_TOKEN = file.read()
 
-INTENTS = ["Does the user wants to know about this restaurant's menu?",
+INTENTS = ["Does the user ask about food, or about the restaurant's menu?",
            "Does the user have an interest into interacting with the restaurant workers?",
            "Does the user need direct human worker assistance?",
            "Is the user looking for information regarding localities, events, or point of interests?",
            "Does the latest user query has any non-sensitive personal information (quirks, hobbies etc.) specific to the user worth storing for better and more enjoyable future interactions, or for the ease of communication with the workers? Only score if the information is identifiable (has clear names as subject for example).",
            "Does the latest user query has any non-sensitive conversational information that's substantial enough to be stored separately in addition to the limited conversation history, or for the ease of communication with the workers?",
            "Does the user actively show a preference of a certain menu?"]
-INTENTS_THRESHOLD = [6, 5, 5, 5, -1, 5, 7]
+INTENTS_THRESHOLD = [0, 0, 0, 0, -1, 0, 0]
+
+subprocess.run(["aws", "sso", "login", "--profile", AWS_PROFILE_NAME], check = True)
 
 class WhisperObject:
     models = ["tiny", "base", "small", "medium", "large-v3"]
@@ -400,9 +404,12 @@ class TTS:
     edgeTTSLanguageVoiceDict = {"ja": "ja-JP-NanamiNeural", "en": "en-US-EmmaNeural", "id": "id-ID-GadisNeural"}
     kokoroTTSLanguageVoiceDict = {"ja": "jf_alpha", "en": "af_heart"}
     pykokoroTTSLanguageCodeDict = {"ja": "ja-jp", "en": "en-us"}
+    pollyTTSLanguageVoiceDict = {"ja": "Mizuki", "en": "Joanna"}
 
     def __init__(self, speakerInstance: Speaker | None = None, fallbackEdgeVoiceModel: str = "ja-JP-NanamiNeural", manual: bool = False, externalSpeaker: bool = False, mode: str = "edge"):
         import edge_tts
+        from google import genai
+        from google.genai import types
         from kokoro import KPipeline
 
         self.mode = mode
@@ -412,6 +419,9 @@ class TTS:
             redundantOverheadConfigThatDoesAbsolutelyNoShit = SynthesisConfig(voice = TTS.kokoroTTSLanguageVoiceDict[language], generation = GenerationConfig(lang = TTS.pykokoroTTSLanguageCodeDict[language]))
             synthesizer = KokoroSynthesizer(redundantOverheadConfigThatDoesAbsolutelyNoShit)
             self._pykokoroSynthesizer = synthesizer.__enter__()
+        self._bedrockSession = boto3.Session(profile_name = AWS_PROFILE_NAME)
+        self._pollyTTS = self._bedrockSession.client("polly", region_name = "ap-northeast-1")
+        self._geminiTTS = genai.Client(http_options = {"api_version": "v1beta"})
         self._voiceShortnames = []
         self._voiceList = []
         self.manual = manual
@@ -443,12 +453,12 @@ class TTS:
             return
         if (speakerInstance == None):
             if (self._speaker.useRTC):
-                self._speaker.play(audioData, sourceSampleRate = 24000, sourceChannels = 1)
+                self._speaker.play(audioData, sourceSampleRate = 24000, sourceChannels = 1, splitChunk = True)
             else:
                 asyncio.create_task(self._speaker.async_play(audioData, sourceSampleRate = 24000, sourceChannels = 1))
         else:
             if (speakerInstance.useRTC):
-                speakerInstance.play(audioData, sourceSampleRate = 24000, sourceChannels = 1)
+                speakerInstance.play(audioData, sourceSampleRate = 24000, sourceChannels = 1, splitChunk = True)
             else:
                 asyncio.create_task(speakerInstance.async_play(audioData, sourceSampleRate = 24000, sourceChannels = 1))
 
@@ -489,6 +499,26 @@ class TTS:
 
             return audioData
 
+        elif (self.mode == "polly"):
+            response = self._pollyTTS.synthesize_speech(Text = text, OutputFormat = "mp3", VoiceId = TTS.pollyTTSLanguageVoiceDict[language], Engine = "neural")
+
+            audioData = response["AudioStream"].read()
+
+            with open("test.mp3", "wb") as file:
+                file.write(audioData)
+
+            audioData = np.array(AudioSegment.from_mp3(BytesIO(audioData)).get_array_of_samples())
+            audioData = audioData.astype(np.float32) / np.iinfo(np.int16).max
+
+            return audioData
+
+        elif (self.mode == "gemini"):
+            response = self._geminiTTS.interactions.create(model = "gemini-3.8-flash-lite-tts", input = [{"type": "user_input", "content": [{"type": "text", "text": text, "annotations": [{"type": "speech_metadata", "style": "calm and friendly",}],}],}], response_format={"type": "audio"}, generation_config={"speech_config": [{"voice": "Achird"}],},)
+
+            audioData = np.frombuffer(base64.b64decode(response.output_audio.data), dtype = np.int16).astype(np.float32) / np.iinfo(np.int16).max
+
+            return audioData
+
     def stop_audio(self):
         try:
             self._speaker.abortPlayback()
@@ -509,7 +539,6 @@ class TTS:
 
 class LLM:
     def __init__(self, model: str = "llama3.2", systemPrompt: str | None = None, enableAudio: bool = True, tts: TTS | None = None, manual: bool = False, local: bool = True, intents: list[str] = [], intentsThreshold: list[int] = []):
-        import ollama
         self.ollama = ollama
         self.asyncClient = self.ollama.AsyncClient()
 
@@ -535,18 +564,16 @@ class LLM:
         self.intentsThreshold = intentsThreshold
         self._enableAudio = enableAudio
         self.systemPrompt = "Be a casual chatting company as a friendly chatbot in a restaurant. Users varies between 1 to 8 people, so keep the flow understandable for more people to follow. Reply in text only and do not use any formatting (bold, italic etc), unnecessary symbols, or emojis as the result will be used to invoke speech using a text-to-speech system. Most importantly, reply shortly, 4 sentences maximum if possible. When asked about something outside your general knowledge (such as events, restaurant menus, news etc.), absolutely do not answer and apologize (suggest asking the human workers instead) unless a system message is provided to supply context or information of said topic. But remember to not be too stiff and cheer up the conversation by showing curiosity, if the situation allows and it's something non-critical. Make sure to take account of possible typo / incoherent input due to speech-to-text inaccuracies, and apply fixes if deemed necessary to fit the context. Ask the user if you're not sure of the original sentence." if systemPrompt == None else systemPrompt
-        self.intentPrompt = "Strictly answer in integer numbers. Evaluate the latest user conversation message and give a score ranging from 0 to 10 for each following user intents. Give one value for each intent entry, and separate each using a single space. Do not use period or any other symbols."
+        self.intentPrompt = "Strictly answer in 0 and 1. Evaluate the latest user conversation message and determine whether each following user intents is true (1) or not (0). Give one value for each intent entry, and separate each using a single space. Do not use period or any other symbols."
         self.response = None
-
-        subprocess.run(["aws", "sso", "login", "--profile", AWS_PROFILE_NAME], check = True)
-        self.bedrockSession = boto3.Session(profile_name = AWS_PROFILE_NAME)
+        self._bedrockSession = boto3.Session(profile_name = AWS_PROFILE_NAME)
         try:
-            self.bedrockClient = self.bedrockSession.client("bedrock-runtime", region_name = "ap-northeast-1") 
+            self._bedrockClient = self._bedrockSession.client("bedrock-runtime", region_name = "ap-northeast-1") 
         except:
-            self.bedrockClient = boto3.client("bedrock-runtime", region_name = "ap-northeast-1", aws_access_key_id = AWS_ACCESS_KEY_ID, aws_secret_access_key = AWS_SECRET_ACCESS_KEY, aws_session_token = AWS_SESSION_TOKEN)     
+            self._bedrockClient = boto3.client("bedrock-runtime", region_name = "ap-northeast-1", aws_access_key_id = AWS_ACCESS_KEY_ID, aws_secret_access_key = AWS_SECRET_ACCESS_KEY, aws_session_token = AWS_SESSION_TOKEN)     
 
     def compile_message(self, info: list[str] = [], message: str | None = None, memory: list[dict[str, str]] = [], mode: str = "chat", language: str | None = None, instruction: str | None = None):
-        supportsSystemPromptFlag = self.model not in ["openai.gpt-oss-120b-1:0", "openai.gpt-oss-20b-1:0", "arn:aws:bedrock:ap-northeast-1::foundation-model/amazon.nova-lite-v1:0"] 
+        supportsSystemPromptFlag = self.model not in ["openai.gpt-oss-120b-1:0", "openai.gpt-oss-20b-1:0", "arn:aws:bedrock:ap-northeast-1::foundation-model/amazon.nova-lite-v1:0", "arn:aws:bedrock:ap-northeast-1:371892040119:application-inference-profile/pq0jshvgpj3e", "arn:aws:bedrock:ap-northeast-1:371892040119:application-inference-profile/ya99i9x44ma9"] 
 
         if (mode == "custom"):
             compiledMessages = [{"role": "system" if supportsSystemPromptFlag else "user", "content": ((self.systemPrompt if instruction == None else instruction) + f" Use the language {language} and translate every other language into it so that it strictly contain only letters from the target language.") if self.local else [{"text": ("This is a system instruction. Instructions for this conversation: " if not supportsSystemPromptFlag else "") + (self.systemPrompt if instruction == None else instruction) + f" Use the language {language} and translate every other language into it so that it strictly contain only letters from the target language."}]}]
@@ -581,7 +608,7 @@ class LLM:
         if (self.local):
             response = self.ollama.chat(model = self.model, messages = compiledMessages)["message"]["content"] if message != None else "Empty input message"
         else:
-            response = self.bedrockClient.converse(modelId = self.model, messages = compiledMessages)
+            response = self._bedrockClient.converse(modelId = self.model, messages = compiledMessages)
             # debug
             print(response)
             try:
@@ -597,7 +624,7 @@ class LLM:
         response = await self.get_response(info = info, message = message, memory = memory, mode = mode, language = language, instruction = instruction)
         return response
 
-    async def audio_chat(self, info: list[str] = [], message: str | None = None, language: str = "en", speakerInstance: Speaker | None = None, memory: list[dict[str, str]] = []) -> str:
+    async def audio_chat(self, info: list[str] = [], message: str | None = None, language: str = "en", speakerInstance: Speaker | None = None, memory: list[dict[str, str]] = [], split: bool = True) -> str:
         if (not self._enableAudio):
             print("Audio is disabled")
             return ""
@@ -605,11 +632,17 @@ class LLM:
             startLLMTime = time.perf_counter()
             response = await self.get_text_response(info = info, message = message, memory = memory, language = language)
             print(f"llm response time: {(time.perf_counter() - startLLMTime):.1f}")
-            response = re.split(r'[.。!！？?\n]+', response)
-            for sentence in response:
+            responseSplitted = re.split(r'[.。!！？?\n]+', response)
+            if (split):
+                for sentence in responseSplitted:
+                    startSpeakTime = time.perf_counter()
+                    self.tts.invoke_speak(text = sentence, language = language, speakerInstance = speakerInstance)
+                    print(f"speak invoke time: {(time.perf_counter() - startSpeakTime):.1f}")
+            else:
                 startSpeakTime = time.perf_counter()
-                self.tts.invoke_speak(text = sentence, language = language, speakerInstance = speakerInstance)
+                self.tts.invoke_speak(text = response, language = language, speakerInstance = speakerInstance)
                 print(f"speak invoke time: {(time.perf_counter() - startSpeakTime):.1f}")
+
             return response
 
     # add info implementation
@@ -722,7 +755,7 @@ class TableResponder:
         return result
     
     async def llm_format_user_memory(self, message: str | None = None) -> list[tuple[str, str]]:
-        result = await self._LLMInstance.get_text_response(message = message, mode = "custom", language = "en", instruction = "Summarize non-sensitive personal information (hobbies etc.) that you can get judging from this message and determine the subject's name. Output the subject's name first and the summary with the following format: 'Name1>Topic=Content'. Summarize multiple users if necessary. Here's the user message: ")
+        result = await self._LLMInstance.get_text_response(message = message, mode = "custom", language = "en", instruction = "REPLY IN JAPANESE. Summarize non-sensitive personal information (hobbies etc.) that you can get judging from this message and determine the subject's name. Output the subject's name first and the summary with the following format: 'Name1>Topic=Content'. Summarize multiple users if necessary. Here's the user message: ")
         result = result.split("|")
         userMemory = []
         for item in result:
@@ -733,7 +766,7 @@ class TableResponder:
         return userMemory
 
     async def llm_format_conversation_memory(self, message: str | None = None) -> list[tuple[str, str]]:
-        result = await self._LLMInstance.get_text_response(message = message, mode = "custom", language = "en", instruction = "Summarize non-sensitive conversational information (activities engaged, small talks, topic of interest etc.) that you can get judging from this message. Output with the following format: 'Topic=Content'.")
+        result = await self._LLMInstance.get_text_response(message = message, mode = "custom", language = "en", instruction = "REPLY IN JAPANESE. Summarize non-sensitive conversational information (activities engaged, small talks, topic of interest etc.) that you can get judging from this message. Output with the following format: 'Topic=Content'.")
         result = result.split("=")
         print(f"llm format conversation memory: {result}")
         return (result[0], result[1])
@@ -778,26 +811,26 @@ class TableResponder:
                     for item in userMemory:
                         # user = await self.llm_match_item(target = item[0], pool = usersName)
                         self.userHistory.append((item[0], item[1], item[2]))
-                    db.execute(f"insert into usermemory select A.user_id, UUID('{self.tableSessionId}'), now(), null, now(), '{item[1]}', '{item[2]}', true from tablesessionmembers as A where A.table_session_id = UUID('{self.tableSessionId}');")
+                    db.execute(f"insert into usermemory select A.user_id, UUID('{self.tableSessionId}'), now(), null, now(), '{item[1]}', '{item[2]}', true from tablesessionmember as A where A.table_session_id = UUID('{self.tableSessionId}');")
                 except:
                     pass
             # store conversation memory
             if (returnTuple := kitanet_helper.succeeds(int, intentsResponse[5]))[0] and returnTuple[1] > self._LLMInstance.intentsThreshold[5]:
                 conversationMemory = await self.llm_format_conversation_memory(message = message)
                 self.conversationHistory.append((conversationMemory[0], conversationMemory[1]))
-                db.execute(f"insert into conversationmemory values (UUID('{self.tableSessionId}'), now(), {conversationMemory[0]}, {conversationMemory[1]});")
-            # store user preference
-            if (returnTuple := kitanet_helper.succeeds(int, intentsResponse[6]))[0] and returnTuple[1] > self._LLMInstance.intentsThreshold[6]:
-                # if (menuInfo == None):
-                #     menuInfo = db.execute("select * from menu where availability = true;")
-                # menuPool = []
-                # for item in menuInfo:
-                #     menuPool.append(item[1])
+                db.execute(f"insert into conversationmemory values (UUID('{self.tableSessionId}'), now(), '{conversationMemory[0]}', '{conversationMemory[1]}');")
+            # # store user preference
+            # if (returnTuple := kitanet_helper.succeeds(int, intentsResponse[6]))[0] and returnTuple[1] > self._LLMInstance.intentsThreshold[6]:
+            #     # if (menuInfo == None):
+            #     #     menuInfo = db.execute("select * from menu where availability = true;")
+            #     # menuPool = []
+            #     # for item in menuInfo:
+            #     #     menuPool.append(item[1])
 
-                # # handle separate prompt for asking name / nickname, consider reconstructing preference saving function to include past conversations
-                # self.llm_filter_pool(pool = menuPool, source = message)
-                # # db.execute(f"insert into usermenupreference values ();")
-                pass
+            #     # # handle separate prompt for asking name / nickname, consider reconstructing preference saving function to include past conversations
+            #     # self.llm_filter_pool(pool = menuPool, source = message)
+            #     # # db.execute(f"insert into usermenupreference values ();")
+            #     pass
 
         print(intentsResponse)
         return info
@@ -847,7 +880,7 @@ class TableResponder:
                         info = await self.llm_process_info(message)
                     except:
                         info = ["Info fetching failed"]
-                    response = await self._LLMInstance.audio_chat(info = info, message = message, language = self.transcriber.languageNoncontextual, speakerInstance = self._speaker, memory = self._memory)
+                    response = await self._LLMInstance.audio_chat(info = info, message = message, language = self.transcriber.languageNoncontextual, speakerInstance = self._speaker, memory = self._memory, split = False)
                     self._add_memory(message = message, response = response)
                 print("finished responding")
                 self.transcriber.mic.ready = False
@@ -871,7 +904,7 @@ class TableResponder:
 
     def close(self):
         self.running = False
-        db.execute(f"update tablesession set conversation_status = false where id = UUID('{self.tableSessionId}');")
+        db.execute(f"update tablesession set conversation_status = false where table_id = (select table_id from tablesession where id = UUID('{self.tableSessionId}'));")
 
     def print_state(self):
         print(f"[{self.transcriber.mic.peakAmplitude:.5f}] [{self.silentTime:.5f}s {self.spoken}] [{self.transcriber.languageNoncontextual}] {self.transcriber.transcribeTextNoncontextual:.40} | {(self._LLMInstance.response if self._LLMInstance.response != None else ""):.40}\033[K")
@@ -954,7 +987,7 @@ async def main():
         db = DB(dbName = DB_NAME, dbUser = DB_USER, dbPassword = DB_PASSWORD)
 
         Transcriber.transcriptionLock = asyncio.Lock()
-        llm = await LLM.create(model = "openai.gpt-oss-120b-1:0", manual = False, externalSpeaker = True, ttsMode = "edge", local = False, intents = INTENTS, intentsThreshold = INTENTS_THRESHOLD) #qwen2.5:3b-instruct-q8_0
+        llm = await LLM.create(model = "arn:aws:bedrock:ap-northeast-1:371892040119:application-inference-profile/ya99i9x44ma9", manual = False, externalSpeaker = True, ttsMode = "edge", local = False, intents = INTENTS, intentsThreshold = INTENTS_THRESHOLD) #qwen2.5:3b-instruct-q8_0
 
         ip = get_ip()
         ipList: list[str] = []
