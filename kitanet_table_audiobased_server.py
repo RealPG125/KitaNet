@@ -82,6 +82,9 @@ async def main():
         await asyncio.sleep(10)
         rtc = RTCInstance(debug = True, ip = serverAddress, port = serverPort)
         await rtc.init_auto_config(offer = False, channels = ["audio", "control"], stackData = True, manual = False)
+
+        await asyncio.sleep(0.25)
+
         rtc.send_data("control", f'CONFIG_{json.dumps({"MICSAMPLERATE": mic.sampleRate})}')
         rtc.send_data("control", f'CONFIG_{json.dumps({"MICCHANNELS": 1 if mic.flatten else mic.channels})}')
         rtc.send_data("control", f'CONFIG_{json.dumps({"SPEAKERSAMPLERATE": speaker.sampleRate})}')
@@ -101,6 +104,8 @@ async def main():
         #     for item in tableSessions:
         #         if item[0] != tableSessions[0]:
         #             db.execute(f"update tablesession set conversation_status = false, end_datetime = now() where id = {item[0]};")
+
+        await asyncio.sleep(0.25)
 
         mic.ready = True
 
