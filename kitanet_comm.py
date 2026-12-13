@@ -139,35 +139,40 @@ class RTCInstance:
 
             uri = f"ws://{serverAddress}:{serverPort}/"
 
-            async with connect(uri) as websocket:
-                await websocket.send("REQOFR")
+            async for websocket in connect(uri):
+                try:
+                    await websocket.send("REQOFR")
 
-                while True:
-                    if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: Waiting for response")
-                    response = await websocket.recv()
+                    while True:
+                        if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: Waiting for response")
+                        response = await websocket.recv()
 
-                    if (response[0:6] == "OFRDAT"):
-                        if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: Offer received")
-                        offerDict: dict[str, str] = json.loads(response[6:])
-                        await self.set_remote_dict(offerDict)
+                        if (response[0:6] == "OFRDAT"):
+                            if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: Offer received")
+                            offerDict: dict[str, str] = json.loads(response[6:])
+                            await self.set_remote_dict(offerDict)
 
-                        await self.create_answer()
-                        while (self.get_state("icegatheringstate") != "complete"):
-                            if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: Waiting ICE gathering")
-                            await asyncio.sleep(0.1)
+                            await self.create_answer()
+                            while (self.get_state("icegatheringstate") != "complete"):
+                                if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: Waiting ICE gathering")
+                                await asyncio.sleep(0.1)
 
-                        if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: Answer created")
-            
-                        await websocket.send("ANSDAT" + json.dumps(self.get_local_dict()))
+                            if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: Answer created")
+                
+                            await websocket.send("ANSDAT" + json.dumps(self.get_local_dict()))
 
-                        while (self.get_state("connectionstate") != "connected"):
-                            if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: Waiting connection, currently {self.get_state('connectionstate')}")
-                            await asyncio.sleep(0.1)
+                            while (self.get_state("connectionstate") != "connected"):
+                                if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: Waiting connection, currently {self.get_state('connectionstate')}")
+                                await asyncio.sleep(0.1)
 
-                        break
+                            break
 
-                if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: WebSocket client closing")
-                await websocket.close(code = 1000)
+                    if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: WebSocket client closing")
+                    await websocket.close(code = 1000)
+                    break
+                except ConnectionClosed:
+                    await asyncio.sleep(0.1)
+                    continue
 
             if (self.enableDebug): print(f"CommsPort instance {self.instanceID} autoconfig: WebSocket client closed")
 
@@ -256,6 +261,17 @@ class RTCInstance:
             if (channel.label == channelName):
                 channel.send(data)
                 if (self.enableDebug): print(f"CommsPort instance {self.instanceID}: Sent data {str(data):.40}...")
+                break
+
+    async def send_data_in_chunks(self, channelName: str, data: Any, chunkSize: int = 16):
+        for channel in self._channels:
+            if (channel.label == channelName):
+                for i in range(0, len(data), chunkSize * 1024):
+                    while (channel.bufferedAmount > 1048576):
+                        await asyncio.sleep(0.01)
+                    chunk = data[i : i + chunkSize * 1024]
+                    channel.send(chunk)
+                if (self.enableDebug): print(f"CommsPort instance {self.instanceID}: Sent chunked data starting with {str(data):.40}...")
                 break
 
     def get_queue(self, channelName: str, block: bool = False):
